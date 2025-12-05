@@ -1,0 +1,59 @@
+{
+  "_comment": "Set the weight increment for each exercise based on YOUR gym's equipment. Use null for exercises you haven't configured yet.",
+
+  "default_increment": 2.5,
+
+  "exercises": {
+    "_comment_push": "=== PUSH DAY EXERCISES ===",
+    "Incline DB Press": null,
+    "Incline DB Press or Cable Press": null,
+    "Cable Fly": null,
+    "Cable Fly (high-to-low)": null,
+    "Cable Lateral Raise": null,
+    "DB or Cable Shoulder Press": null,
+    "Face Pull": null,
+    "Cable Overhead Triceps Extension": null,
+
+    "_comment_pull": "=== PULL DAY EXERCISES ===",
+    "Lat Pulldown": null,
+    "Seated Row": null,
+    "Cable Row": null,
+    "Bent Over Row": null,
+    "Face Pull": null,
+    "Bicep Curl": null,
+    "Hammer Curl": null,
+    "Cable Curl": null,
+    "Rear Delt Fly": null,
+
+    "_comment_legs": "=== LEG DAY EXERCISES ===",
+    "Squat": null,
+    "Leg Press": null,
+    "Romanian Deadlift": null,
+    "Leg Curl": null,
+    "Leg Extension": null,
+    "Calf Raise": null,
+    "Hip Thrust": null,
+    "Bulgarian Split Squat": null,
+    "Goblet Squat": null,
+
+    "_comment_compound": "=== COMPOUND LIFTS ===",
+    "Bench Press": null,
+    "Deadlift": null,
+    "Overhead Press": null,
+    "Barbell Row": null,
+
+    "_comment_accessories": "=== ACCESSORIES ===",
+    "Tricep Pushdown": null,
+    "Tricep Extension": null,
+    "Lateral Raise": null,
+    "Front Raise": null,
+    "Shrugs": null,
+    "Ab Crunch Machine": null
+  },
+
+  "progression_settings": {
+    "consecutive_sessions_to_increase": 2,
+    "stagnation_threshold_sessions": 4,
+    "history_lookback_sessions": 5
+  }
+}
