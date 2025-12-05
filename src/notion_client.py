@@ -2,7 +2,9 @@ from datetime import datetime, date
 from typing import Optional
 from dataclasses import dataclass
 import httpx
+import time
 from notion_client import Client
+from notion_client.errors import APIResponseError
 
 from . import config
 
@@ -33,6 +35,11 @@ class NotionWorkoutClient:
     COL_WEIGHT = 2
     COL_SETS = 3
 
+    # Rate limit settings
+    MAX_RETRIES = 3
+    RETRY_DELAY = 1.0  # seconds
+    REQUEST_DELAY = 0.35  # ~3 requests per second
+
     def __init__(self):
         if not config.NOTION_API_KEY:
             raise ValueError("NOTION_API_KEY not set in environment")
@@ -52,6 +59,41 @@ class NotionWorkoutClient:
             timeout=30.0
         )
 
+        # Cache to reduce API calls
+        self._table_cache: dict[str, str] = {}  # page_id -> table_id
+        self._exercises_cache: dict[str, list] = {}  # page_id -> exercises
+        self._last_request_time = 0.0
+
+    def _rate_limit_delay(self):
+        """Ensure we don't exceed rate limits."""
+        elapsed = time.time() - self._last_request_time
+        if elapsed < self.REQUEST_DELAY:
+            time.sleep(self.REQUEST_DELAY - elapsed)
+        self._last_request_time = time.time()
+
+    def _retry_on_rate_limit(self, func, *args, **kwargs):
+        """Retry a function if rate limited."""
+        from . import logger as log
+        for attempt in range(self.MAX_RETRIES):
+            try:
+                self._rate_limit_delay()
+                return func(*args, **kwargs)
+            except APIResponseError as e:
+                if e.status == 429:  # Rate limited
+                    wait_time = self.RETRY_DELAY * (attempt + 1)
+                    log.logger.warning(f"Rate limited by Notion API, waiting {wait_time}s (attempt {attempt + 1}/{self.MAX_RETRIES})")
+                    time.sleep(wait_time)
+                else:
+                    raise
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code == 429:
+                    wait_time = self.RETRY_DELAY * (attempt + 1)
+                    log.logger.warning(f"Rate limited by Notion API, waiting {wait_time}s (attempt {attempt + 1}/{self.MAX_RETRIES})")
+                    time.sleep(wait_time)
+                else:
+                    raise
+        raise Exception("Max retries exceeded for Notion API")
+
     def _format_id(self, raw_id: str) -> str:
         """Format a Notion ID with hyphens if needed."""
         if "-" in raw_id:
@@ -59,12 +101,15 @@ class NotionWorkoutClient:
         return f"{raw_id[:8]}-{raw_id[8:12]}-{raw_id[12:16]}-{raw_id[16:20]}-{raw_id[20:]}"
 
     def _query_database(self, database_id: str, filter_params: Optional[dict] = None) -> dict:
-        """Query a database using direct HTTP call."""
-        url = f"{self.BASE_URL}/databases/{database_id}/query"
-        body = filter_params or {}
-        response = self._http_client.post(url, json=body)
-        response.raise_for_status()
-        return response.json()
+        """Query a database using direct HTTP call with rate limiting."""
+        def _do_query():
+            url = f"{self.BASE_URL}/databases/{database_id}/query"
+            body = filter_params or {}
+            response = self._http_client.post(url, json=body)
+            response.raise_for_status()
+            return response.json()
+
+        return self._retry_on_rate_limit(_do_query)
 
     def get_workout_pages(self, created_after: Optional[date] = None) -> list[dict]:
         """Fetch workout pages from the parent database."""
@@ -84,18 +129,30 @@ class NotionWorkoutClient:
         return response.get("results", [])
 
     def get_table_block_id(self, page_id: str) -> Optional[str]:
-        """Find the table block within a workout page."""
-        blocks = self.client.blocks.children.list(block_id=page_id)
+        """Find the table block within a workout page (cached)."""
+        # Check cache first
+        if page_id in self._table_cache:
+            return self._table_cache[page_id]
+
+        def _do_list():
+            return self.client.blocks.children.list(block_id=page_id)
+
+        blocks = self._retry_on_rate_limit(_do_list)
 
         for block in blocks.get("results", []):
             if block.get("type") == "table":
-                return block.get("id")
+                table_id = block.get("id")
+                self._table_cache[page_id] = table_id
+                return table_id
 
         return None
 
     def get_table_rows(self, table_id: str) -> list[dict]:
-        """Get all rows from a table block."""
-        rows = self.client.blocks.children.list(block_id=table_id)
+        """Get all rows from a table block with rate limiting."""
+        def _do_list():
+            return self.client.blocks.children.list(block_id=table_id)
+
+        rows = self._retry_on_rate_limit(_do_list)
         return [r for r in rows.get("results", []) if r.get("type") == "table_row"]
 
     def parse_table_row(
@@ -170,8 +227,13 @@ class NotionWorkoutClient:
             workout_type=workout_type
         )
 
-    def get_exercises_for_workout(self, page_id: str, workout_date: date, workout_type: Optional[str] = None) -> list[ExerciseEntry]:
-        """Get all exercise entries from a workout page's table."""
+    def get_exercises_for_workout(self, page_id: str, workout_date: date, workout_type: Optional[str] = None, use_cache: bool = True) -> list[ExerciseEntry]:
+        """Get all exercise entries from a workout page's table (with optional caching)."""
+        # Check cache first (only for historical lookups with weight data)
+        cache_key = f"{page_id}_{workout_date}"
+        if use_cache and cache_key in self._exercises_cache:
+            return self._exercises_cache[cache_key]
+
         table_id = self.get_table_block_id(page_id)
         if not table_id:
             return []
@@ -183,6 +245,10 @@ class NotionWorkoutClient:
             entry = self.parse_table_row(row, table_id, workout_date, workout_type)
             if entry:
                 exercises.append(entry)
+
+        # Cache completed workouts (those with weight data)
+        if use_cache and exercises and all(e.weight is not None for e in exercises if e.movement):
+            self._exercises_cache[cache_key] = exercises
 
         return exercises
 
@@ -270,7 +336,8 @@ class NotionWorkoutClient:
     def has_unfilled_weights(self, page_id: str) -> bool:
         """Check if a workout page has exercises without weights filled in."""
         workout_date = date.today()  # Just for parsing
-        exercises = self.get_exercises_for_workout(page_id, workout_date)
+        # Always fetch fresh data for this check (bypass cache)
+        exercises = self.get_exercises_for_workout(page_id, workout_date, use_cache=False)
 
         for entry in exercises:
             if entry.movement and entry.weight is None:
@@ -285,7 +352,7 @@ class NotionWorkoutClient:
         current_cells: list,
         reason: Optional[str] = None
     ) -> bool:
-        """Update a table row with suggested weight."""
+        """Update a table row with suggested weight (with rate limiting)."""
         # Build new cells - keep existing content, update weight column
         new_cells = []
 
@@ -301,25 +368,36 @@ class NotionWorkoutClient:
                 # Keep existing content
                 new_cells.append(cell)
 
-        try:
-            self.client.blocks.update(
+        def _do_update():
+            return self.client.blocks.update(
                 block_id=row_id,
                 table_row={"cells": new_cells}
             )
+
+        try:
+            self._retry_on_rate_limit(_do_update)
             return True
         except Exception as e:
             print(f"Error updating row {row_id}: {e}")
             return False
 
     def get_unfilled_exercises(self, page_id: str, workout_date: date, workout_type: Optional[str] = None) -> list[ExerciseEntry]:
-        """Get exercises that need weight suggestions."""
-        exercises = self.get_exercises_for_workout(page_id, workout_date, workout_type)
+        """Get exercises that need weight suggestions (bypasses cache for fresh data)."""
+        exercises = self.get_exercises_for_workout(page_id, workout_date, workout_type, use_cache=False)
         return [e for e in exercises if e.movement and e.weight is None]
 
+    def clear_cache(self):
+        """Clear all caches (useful for testing or after long periods)."""
+        self._table_cache.clear()
+        self._exercises_cache.clear()
+
     def get_row_cells(self, row_id: str) -> list:
-        """Get the current cells of a table row."""
+        """Get the current cells of a table row with rate limiting."""
+        def _do_retrieve():
+            return self.client.blocks.retrieve(block_id=row_id)
+
         try:
-            block = self.client.blocks.retrieve(block_id=row_id)
+            block = self._retry_on_rate_limit(_do_retrieve)
             return block.get("table_row", {}).get("cells", [])
         except Exception as e:
             print(f"Error retrieving row {row_id}: {e}")
